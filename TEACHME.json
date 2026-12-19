@@ -1,0 +1,48 @@
+{
+  "schema": "static.teachme/v1",
+  "repository": "the-static-collective/GOATnote",
+  "purpose": "Local browser notebook with saved versions, version-bound margins, and return threads. Plain-text browser storage; not a secure archive.",
+  "useme": "README.md",
+  "capabilities": [
+    {
+      "id": "note.capture",
+      "summary": "Write and save a local note with version-bound margins",
+      "inputs": [
+        "human-text"
+      ],
+      "outputs": [
+        "notebook-state"
+      ],
+      "effects": [
+        "write-browser-localstorage"
+      ],
+      "source": "index.html",
+      "state": "implemented"
+    },
+    {
+      "id": "note.export",
+      "summary": "Export a notebook JSON backup or a selected Markdown note",
+      "inputs": [
+        "notebook-state"
+      ],
+      "outputs": [
+        "notebook-export"
+      ],
+      "effects": [
+        "user-selected-download"
+      ],
+      "source": "index.html",
+      "state": "implemented"
+    }
+  ],
+  "neighbors": [
+    {
+      "repository": "the-static-collective/CANNON",
+      "relation": "prospective discovery"
+    },
+    {
+      "repository": "the-static-collective/static-workbench",
+      "relation": "prospective writing surface"
+    }
+  ]
+}
