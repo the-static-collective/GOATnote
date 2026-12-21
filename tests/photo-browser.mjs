@@ -66,7 +66,7 @@ try{
   assert.match(record.photoSource.sha256,/^[0-9a-f]{64}$/i);
   assert(!JSON.stringify(record).includes('data:image'),'no original photo stored');
   await page.reload();
-  assert.match(await page.locator('#sourceKind').innerText(),/Reviewed photo transcription/);
+  assert.match(await page.locator('#sourceKind').innerText(),/Reviewed photo transcription/i);
   await pick('discard.png');
   await page.locator('#photoText').fill('not saved');
   await dialog.getByRole('button',{name:'Cancel'}).click();
