@@ -1,0 +1,17 @@
+{
+  "name": "goatnote-offline-photo-build",
+  "private": true,
+  "scripts": {
+    "build:photo": "node scripts/build-photo.mjs",
+    "test": "node tests/smoke.mjs",
+    "test:photo": "node tests/photo-browser.mjs"
+  },
+  "dependencies": {
+    "@tesseract.js-data/eng": "1.0.0",
+    "tesseract.js": "6.0.1",
+    "tesseract.js-core": "6.0.0"
+  },
+  "devDependencies": {
+    "playwright-core": "1.52.0"
+  }
+}
