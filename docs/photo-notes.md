@@ -15,6 +15,23 @@ available, a SHA-256 fingerprint of the original bytes. It does not store
 the photo, unreviewed machine text, or EXIF fields. Keep the original image
 separately. Notes and backups are not encrypted by this app.
 
+## Check an individual line
+
+After **Read text**, tap a recognized line to see a padded crop from the original
+photo. The review shows low reader scores as suggestions, not proof. Fix the
+line and choose **Apply line correction**, or choose **Mark line [unclear]**.
+These update only the unsaved transcription. Nothing enters the notebook
+until **Save as new note**.
+
+The browser uses [Tesseract.js's structured line boxes](https://github.com/naptha/tesseract.js/blob/v6.0.1/docs/api.md)
+from the existing read and converts them back into original photo coordinates,
+including when reading the right half or resizing a large image. It borrows the
+source-crop idea from [MOTIF FIELD-008](https://github.com/the-static-collective/MOTIF/blob/52a6f6ee920413713a1b6f8d7e92b06e2aa8d3de/experiments/field008/reinspect.py).
+It does not use a second model or claim to recognize more words. The OCR can
+miss a line entirely, so compare with the full photo as well. If the reader's
+line order disagrees with its transcript, or you edit the full transcript
+directly, the source crops remain viewable but can no longer replace text.
+
 ## Run the reader
 
 ```sh

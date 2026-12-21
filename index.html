@@ -9,6 +9,11 @@
 #photoDialog{max-inline-size:min(860px,calc(100vw - 24px));width:860px;max-block-size:calc(100dvh - 24px);border:1px solid #c9c9bd;border-radius:16px;padding:20px;color:inherit;background:#f6f5f0}
 #photoDialog::backdrop{background:#1b291fc0}.photo-review{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-block:12px}.photo-review img{max-width:100%;max-height:55vh;object-fit:contain}.photo-review textarea,.photo-review input{width:100%}
 @media(max-width:650px){.photo-review{grid-template-columns:1fr}.photo-review img{max-height:28vh}}
+.line-choices{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0;max-height:10rem;overflow:auto}
+.line-choices button{max-width:100%;text-align:left;overflow-wrap:anywhere}
+.line-choices button[aria-pressed="true"]{outline:2px solid #2d6547;outline-offset:-2px}
+.line-detail{padding:12px;border:1px solid #c9c9bd;border-radius:9px;margin-bottom:12px;scroll-margin-block:1em}
+#lineCrop{display:block;max-width:100%;min-height:3.25em;max-height:20vh;object-fit:contain;margin-bottom:10px;background:white;width:100%}
 </style>
 </head>
 <body>
@@ -32,6 +37,23 @@
     <div><img id="photoPreview" alt="Selected page to transcribe" hidden></div>
     <div class="field">
       <label for="photoTitle">Note title</label><input id="photoTitle" maxlength="160" value="Photo note">
+      <section id="lineReview" hidden aria-labelledby="lineReviewTitle">
+        <h3 id="lineReviewTitle">Check individual lines</h3>
+        <p class="muted">Tap a line to see the original ink. The reader can miss lines; compare with the full photo too.</p>
+        <button id="showSuggestedLine" type="button" hidden>Show a suggested check</button>
+        <div id="lineChoices" class="line-choices" aria-label="Lines found on the page"></div>
+        <div id="lineDetail" class="line-detail" hidden>
+          <h4 id="lineHeading" tabindex="-1">Check line</h4>
+          <canvas id="lineCrop" role="img" aria-label="Enlarged crop from the original photo">Enlarged crop from the original photo</canvas>
+          <label for="lineText">Line transcription</label>
+          <input id="lineText" type="text" maxlength="40000">
+          <p class="muted" id="lineNote" role="status"></p>
+          <div class="toolbar">
+            <button id="useLine" type="button">Apply line correction</button>
+            <button id="markUnclear" type="button">Mark line [unclear]</button>
+          </div>
+        </div>
+      </section>
       <label for="photoText">Reviewed transcription</label>
       <textarea id="photoText" rows="9" maxlength="40000" placeholder="Read text, or paste or type what you see. Use [unclear] rather than guessing." disabled></textarea>
     </div>
@@ -50,6 +72,141 @@ try{let saved=localStorage.getItem(KEY);if(saved){const obj=JSON.parse(saved);if
 // Capture pattern adapted from GrO WALL-E Field Scout (see docs/photo-notes.md).
 const photoLimit=15*1024*1024, photoTextLimit=40000;
 let photo=null, photoURL=null, photoEpoch=0, photoBusy=false, readerScript=null, readerJob=null;
+let photoLines=[],selectedLine=-1;
+// BEGIN line review core: deterministic mapping, no persistence or network.
+const maxReviewLines=120;
+function makeLineReview(text,blocks,geometry){
+  if(!Array.isArray(blocks))return [];
+  const {offset,width,height,canvasWidth,canvasHeight}=geometry;
+  if(![offset,width,height,canvasWidth,canvasHeight].every(Number.isFinite)||
+    offset<0||Math.min(width,height,canvasWidth,canvasHeight)<=0)return [];
+  const rows=[];
+  outer: for(const block of blocks)for(const para of (block.paragraphs||[])){
+    for(const line of (para.lines||[])){
+      if(rows.length>=maxReviewLines)break outer;
+      const guess=typeof line.text==='string'?line.text.trim():'', box=line.bbox;
+      if(!guess||guess.includes('\n')||!box)continue;
+      const {x0,y0,x1,y1}=box;
+      if(![x0,y0,x1,y1].every(Number.isFinite)||x0<0||y0<0||
+        x1>canvasWidth||y1>canvasHeight||x0>=x1||y0>=y1)continue;
+      const scores=(line.words||[]).filter(w=>typeof w.text==='string'&&w.text.trim()&&
+        Number.isFinite(w.confidence)&&w.confidence>=0&&w.confidence<=100).map(w=>w.confidence);
+      rows.push({id:rows.length+1,guess,reading:guess,span:null,checked:false,
+        score:scores.length?Math.min(...scores):null,
+        box:{x0:offset+x0*width/canvasWidth,y0:y0*height/canvasHeight,
+             x1:offset+x1*width/canvasWidth,y1:y1*height/canvasHeight}});
+    }
+  }
+  // Link only if both outputs agree on the complete line order. Ordinal
+  // linkage is safe even when two different source lines contain identical text.
+  const transcript=[...text.matchAll(/[^\n]+/g)].filter(m=>m[0].trim());
+  if(transcript.length===rows.length&&rows.every((r,i)=>r.guess===transcript[i][0].trim())){
+    rows.forEach((r,i)=>{
+      const m=transcript[i];
+      const start=m.index+m[0].length-m[0].trimStart().length;
+      r.span={start,end:start+r.guess.length};
+    });
+  }
+  return rows;
+}
+function cropForLine(box,width,height){
+  const pad=Math.max(4,(box.y1-box.y0)*.32);
+  const x=Math.max(0,Math.floor(box.x0-pad)),y=Math.max(0,Math.floor(box.y0-pad));
+  const right=Math.min(width,Math.ceil(box.x1+pad)),bottom=Math.min(height,Math.ceil(box.y1+pad));
+  return {x,y,width:right-x,height:bottom-y};
+}
+function applyLineReview(text,rows,selected,value,maxLength){
+  const line=rows[selected],span=line?.span;
+  if(!span||!value||/[\r\n]/.test(value)||text.slice(span.start,span.end)!==line.reading)return null;
+  const edited=text.slice(0,span.start)+value+text.slice(span.end);
+  if(edited.length>maxLength)return null;
+  const shift=value.length-(span.end-span.start);
+  const next=rows.map((r,i)=>{
+    if(i===selected)return {...r,reading:value,checked:true,span:{start:span.start,end:span.start+value.length}};
+    if(!r.span||r.span.start<span.end)return r;
+    return {...r,span:{start:r.span.start+shift,end:r.span.end+shift}};
+  });
+  return {text:edited,rows:next};
+}
+// END line review core.
+
+function clearLineReview(){
+  photoLines=[];selectedLine=-1;
+  $('lineChoices').replaceChildren();
+  $('lineReview').hidden=true;$('lineDetail').hidden=true;
+  $('lineCrop').width=1;$('lineCrop').height=1;
+  $('lineText').value='';
+}
+function selectedPhotoLine(){return photoLines[selectedLine]||null;}
+function pendingLineEdit(){
+  const line=selectedPhotoLine();
+  return !!line?.span&&$('lineText').value!==line.reading;
+}
+function renderLineChoices(){
+  $('lineReview').hidden=!photoLines.length;
+  const selected=selectedPhotoLine();
+  const suggest=photoLines.filter(l=>!l.checked&&l.span&&l.score!==null&&l.score<70)
+    .sort((a,b)=>a.score-b.score||a.id-b.id)[0];
+  $('showSuggestedLine').hidden=!suggest;
+  $('showSuggestedLine').disabled=photoBusy;
+  $('showSuggestedLine').onclick=()=>openPhotoLine(suggest.id-1);
+  const list=$('lineChoices');
+  list.replaceChildren();
+  photoLines.forEach((line,i)=>{
+    const button=document.createElement('button');
+    button.type='button';
+    button.textContent='Line '+line.id+': '+line.reading.slice(0,90)+(line.checked?' · Reviewed':
+      line.score!==null&&line.score<70?' · Suggested check':'');
+    button.setAttribute('aria-pressed',String(line===selected));
+    button.disabled=photoBusy;
+    button.onclick=()=>openPhotoLine(i);
+    list.append(button);
+  });
+}
+function renderLineEditor(){
+  const line=selectedPhotoLine();
+  $('lineText').disabled=photoBusy||!line?.span;
+  $('useLine').disabled=photoBusy||!line?.span||!$('lineText').value.trim();
+  $('markUnclear').disabled=photoBusy||!line?.span;
+  $('lineNote').textContent=!line?.span?
+    'This crop is viewable, but its text is no longer linked to the draft. Edit the full transcription below.':
+    pendingLineEdit()?'Apply this correction before saving your note.':
+    'Compare the crop with the text. A reader score is only a hint.';
+}
+function openPhotoLine(index){
+  if(photoBusy)return;
+  if(index===selectedLine&&!$('lineDetail').hidden){$('lineHeading').focus();return;}
+  if(pendingLineEdit()&&!confirm('Discard your unapplied line correction?'))return;
+  const line=photoLines[index];
+  if(!line)return;
+  selectedLine=index;
+  const original=$('photoPreview'),canvas=$('lineCrop');
+  const crop=cropForLine(line.box,original.naturalWidth,original.naturalHeight);
+  const scale=Math.min(1,1400/Math.max(crop.width,crop.height));
+  canvas.width=Math.max(1,Math.round(crop.width*scale));
+  canvas.height=Math.max(1,Math.round(crop.height*scale));
+  const ctx=canvas.getContext('2d',{alpha:false});
+  ctx.fillStyle='white';ctx.fillRect(0,0,canvas.width,canvas.height);
+  ctx.drawImage(original,crop.x,crop.y,crop.width,crop.height,0,0,canvas.width,canvas.height);
+  $('lineHeading').textContent='Check line '+line.id;
+  $('lineText').value=line.reading;
+  $('lineDetail').hidden=false;
+  renderLineChoices();syncPhotoButtons();$('lineHeading').focus();
+}
+function commitPhotoLine(value){
+  if(photoBusy)return;
+  const result=applyLineReview($('photoText').value,photoLines,selectedLine,value.trim(),photoTextLimit);
+  if(!result){
+    $('photoStatus').textContent='Could not apply this line. Edit the full transcription below.';
+    return;
+  }
+  photoLines=result.rows;
+  $('photoText').value=result.text;
+  $('lineText').value=photoLines[selectedLine].reading;
+  $('photoStatus').textContent='Line updated in this draft. Nothing has been saved.';
+  renderLineChoices();syncPhotoButtons();$('lineHeading').focus();
+}
+
 function sourceLabel(s){
   return s?.kind==='photo-transcription'&&typeof s.name==='string'&&s.name.length<=160
     ? 'Reviewed photo transcription · '+s.name : null;
@@ -57,8 +214,9 @@ function sourceLabel(s){
 function syncPhotoButtons(){
   $('readPhoto').disabled=!photo||photoBusy;
   $('photoRegion').disabled=!photo||photoBusy;
-  $('photoText').disabled=!photo||photoBusy;
-  $('savePhoto').disabled=!photo||photoBusy||!$('photoText').value.trim();
+  $('photoText').disabled=!photo||photoBusy||pendingLineEdit();
+  $('savePhoto').disabled=!photo||photoBusy||pendingLineEdit()||!$('photoText').value.trim();
+  renderLineEditor();
 }
 function stopReader(job){
   if(!job)return;
@@ -74,7 +232,7 @@ function clearPhoto(){
   photoEpoch++;
   stopReader(readerJob);readerJob=null;
   if(photoURL)URL.revokeObjectURL(photoURL);
-  photoURL=null;photo=null;photoBusy=false;
+  photoURL=null;photo=null;photoBusy=false;clearLineReview();
   $('photoPreview').hidden=true;$('photoPreview').removeAttribute('src');
   $('photoTitle').value='Photo note';$('photoText').value='';$('photoRegion').value='full';
   $('photoStatus').textContent='Nothing has been saved.';
@@ -133,13 +291,13 @@ async function readPhoto(){
   if(!photo||photoBusy)return;
   if($('photoText').value.trim()&&!confirm('Replace the current transcription with a new reading?'))return;
   const epoch=photoEpoch, job={worker:null,stopped:false,closed:false},region=$('photoRegion').value;readerJob=job;
-  photoBusy=true;syncPhotoButtons();
+  photoBusy=true;renderLineChoices();syncPhotoButtons();
   $('photoStatus').textContent='Starting local text reader…';
   let timer;
   try{
     const work=async()=>{
       const reader=await loadPhotoReader();
-      if(job.stopped)return '';
+      if(job.stopped)return null;
       const base=new URL('./ocr/',location.href);
       job.worker=await reader.createWorker('eng',1,{
         workerPath:new URL('worker.min.js',base).href,
@@ -152,7 +310,7 @@ async function readPhoto(){
             'Reading text… '+Math.round(m.progress*100)+'%':'Preparing the local reader…';
         }
       });
-      if(job.stopped){job.closed=true;await job.worker.terminate();return '';}
+      if(job.stopped){job.closed=true;await job.worker.terminate();return null;}
       const preview=$('photoPreview'), canvas=document.createElement('canvas');
       const midpoint=Math.ceil(preview.naturalWidth/2);
       const width=region==='left'?midpoint:region==='right'?preview.naturalWidth-midpoint:preview.naturalWidth;
@@ -164,17 +322,24 @@ async function readPhoto(){
       const ctx=canvas.getContext('2d',{alpha:false});
       ctx.fillStyle='white';ctx.fillRect(0,0,canvas.width,canvas.height);
       ctx.drawImage(preview,offset,0,width,height,0,0,canvas.width,canvas.height);
-      const {data}=await job.worker.recognize(canvas);
-      return data.text;
+      // Tesseract.js v6 has opt-in structured output. Ask for line boxes
+      // from the same pass instead of loading a second model.
+      const {data}=await job.worker.recognize(canvas,{}, {text:true,blocks:true});
+      return {data,geometry:{offset,width,height,canvasWidth:canvas.width,canvasHeight:canvas.height}};
     };
     const deadline=new Promise((_,reject)=>{
       job.abort=reject;
       timer=setTimeout(()=>reject(Error('The reader timed out.')),90000);
     });
-    const text=await Promise.race([work(),deadline]);
-    if(epoch!==photoEpoch)return;
+    const result=await Promise.race([work(),deadline]);
+    if(epoch!==photoEpoch||!result)return;
+    const text=result.data.text.trimEnd();
     if(text.length>photoTextLimit)throw Error('Too much text for one page. Crop the photo and try again.');
-    if(text.trim())$('photoText').value=text.trimEnd();
+    if(text.trim()){
+      clearLineReview();
+      $('photoText').value=text;
+      photoLines=makeLineReview(text,result.data.blocks,result.geometry);
+    }
     $('photoStatus').textContent=text.trim()?'Compare this draft with your photo before saving.':
       'No legible text found. Try a sharper crop, or type or paste the transcription.';
   }catch(err){
@@ -186,7 +351,11 @@ async function readPhoto(){
     clearTimeout(timer);
     stopReader(job);
     if(readerJob===job)readerJob=null;
-    if(epoch===photoEpoch){photoBusy=false;syncPhotoButtons();$('photoText').focus();}
+    if(epoch===photoEpoch){
+      photoBusy=false;renderLineChoices();syncPhotoButtons();
+      const next=$('showSuggestedLine');
+      (photoLines.length?next.hidden?$('lineChoices').firstElementChild:next:$('photoText')).focus();
+    }
   }
 }
 $('photoNote').onclick=()=>{
@@ -199,12 +368,24 @@ for(const id of ['cameraImage','pickImage'])$(id).onchange=async e=>{
   if(file)await photoFile(file);
 };
 $('readPhoto').onclick=readPhoto;
-$('photoText').oninput=syncPhotoButtons;
+$('photoText').oninput=()=>{
+  // A free-form edit can move or duplicate lines. Keep the original crop
+  // previews, but never splice into text when their anchors are stale.
+  if(photoLines.some(l=>l.span)){
+    photoLines=photoLines.map(l=>({...l,span:null,checked:false}));
+    $('photoStatus').textContent='Full draft edited. Source crops are still viewable; line corrections are no longer linked.';
+    renderLineChoices();
+  }
+  syncPhotoButtons();
+};
+$('lineText').oninput=syncPhotoButtons;
+$('useLine').onclick=()=>commitPhotoLine($('lineText').value);
+$('markUnclear').onclick=()=>commitPhotoLine('[unclear]');
 $('photoDialog').onclose=clearPhoto;
 $('cancelPhoto').onclick=()=>$('photoDialog').close();
 $('savePhoto').onclick=()=>{
   const text=$('photoText').value;
-  if(!photo||photoBusy||!text.trim()||text.length>photoTextLimit)return;
+  if(!photo||photoBusy||pendingLineEdit()||!text.trim()||text.length>photoTextLimit)return;
   flushDraft();
   const record={id:uid(),title:$('photoTitle').value.trim().slice(0,160)||'Photo note',
     createdAt:stamp(),updatedAt:stamp(),draft:text,versions:[],margins:[],returnThreads:[],photoSource:photo};

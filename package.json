@@ -3,7 +3,7 @@
   "private": true,
   "scripts": {
     "build:photo": "node scripts/build-photo.mjs",
-    "test": "node tests/smoke.mjs",
+    "test": "node tests/smoke.mjs && node tests/line-review.mjs",
     "test:photo": "node tests/photo-browser.mjs"
   },
   "dependencies": {

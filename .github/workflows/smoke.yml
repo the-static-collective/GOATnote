@@ -15,7 +15,7 @@ jobs:
         with:
           node-version: '22'
       - run: node --check sw.js
-      - run: node tests/smoke.mjs
+      - run: npm test
 
       - run: npm ci --ignore-scripts
       - run: npm run build:photo
