@@ -3,13 +3,25 @@ on:
   push:
     branches: [main]
   pull_request:
+permissions:
+  contents: read
 jobs:
   smoke:
     runs-on: ubuntu-latest
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
       - run: node --check sw.js
-      - run: node tests/smoke.mjs
+      - run: npm test
+
+      - run: npm ci --ignore-scripts
+      - run: npm run build:photo
+      - name: Read and review a page in Chrome
+        run: npm run test:photo
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GOATnote-photo-bundle
+          path: dist/

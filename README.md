@@ -22,6 +22,10 @@ Open [index.html](index.html) in a modern browser. No build, account, API key, o
 
 Keyboard: Ctrl/Cmd+S saves a version; Ctrl/Cmd+Alt+M opens a margin; Ctrl/Cmd+Alt+N creates a note; Ctrl/Cmd+Alt+D opens Today.
 
+## Photo notes
+
+Use **+ Photo note** to take or open a single page, review the transcription, and save it as a new note. The local English reader is optional; [build the photo-reading bundle](docs/photo-notes.md) for automatic text recognition. You can still preview and type or paste without the bundle. No photo is uploaded or stored in the notebook.
+
 ## Data and safety
 
 The current version stores plain-text content in this browser's `localStorage`. There is no account, cloud sync, server, encryption, or automatic off-device backup. Browser clearing, private browsing, device failure, storage exhaustion, or opening the app under another origin may make notes unavailable. **Keep regular exported backups somewhere you control. Do not treat this build as secure storage for sensitive testimony or private identity records.** Do not put private notes into the public repository.
