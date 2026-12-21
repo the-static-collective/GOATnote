@@ -27,6 +27,8 @@
   <div class="toolbar">
     <button id="takePhoto" type="button">Take photo</button>
     <button id="choosePhoto" type="button">Choose image</button>
+    <button id="rotateLeft" type="button" disabled>Rotate left</button>
+    <button id="rotateRight" type="button" disabled>Rotate right</button>
     <button id="readPhoto" type="button" disabled>Read text</button>
   </div>
   <input id="cameraImage" class="file" type="file" accept="image/jpeg,image/png" capture="environment" aria-label="Take photo">
@@ -52,6 +54,24 @@
             <button id="useLine" type="button">Apply line correction</button>
             <button id="markUnclear" type="button">Mark line [unclear]</button>
           </div>
+          <details id="retryTools">
+            <summary>Try reading just this line again</summary>
+            <label for="retryView">Reader view</label>
+            <select id="retryView">
+              <option value="auto">Suggested first</option>
+              <option value="original">Original ink</option>
+              <option value="contrast">Gentle contrast</option>
+            </select>
+            <button id="readLineAgain" type="button">Read this line again</button>
+            <p class="muted" id="retryPreference"></p>
+            <p id="retryWitness" role="status"></p>
+            <div id="retryResult" hidden>
+              <label for="retryText">Second reading (not saved)</label>
+              <textarea id="retryText" readonly rows="2"></textarea>
+              <button id="useRetry" type="button">Use second reading</button>
+            </div>
+            <button id="resetRetryPreference" type="button" hidden>Forget reader preference</button>
+          </details>
         </div>
       </section>
       <label for="photoText">Reviewed transcription</label>
@@ -130,8 +150,47 @@ function applyLineReview(text,rows,selected,value,maxLength){
 }
 // END line review core.
 
+// BEGIN retry witness core: no model, storage or network.
+const retryModes=['original','contrast'];
+function safeRetryCrop(lines,index,width,height){
+  const current=lines[index];
+  if(!current?.span)return {reason:'This line is no longer linked to the draft.'};
+  if(current.checked)return {reason:'This line was already reviewed. Reread will not touch it.'};
+  // Only an exact line box may enter the retry. The larger human preview is
+  // deliberately not reused: its padding can include neighboring ink.
+  const q=current.box||{}, vals=[q.x0,q.y0,q.x1,q.y1,width,height];
+  if(!vals.every(Number.isFinite)||q.x0<0||q.y0<0||q.x1>width||q.y1>height||
+     q.x1<=q.x0||q.y1<=q.y0)return {reason:'This line has no valid photo crop.'};
+  const x=Math.floor(q.x0),y=Math.floor(q.y0),r=Math.ceil(q.x1),b=Math.ceil(q.y1);
+  if(lines.some((line,i)=>i!==index&&line.box&&
+    x<line.box.x1&&r>line.box.x0&&y<line.box.y1&&b>line.box.y0))
+    return {reason:'Crop overlaps another detected line. Review the original ink by hand.'};
+  return {crop:{x,y,width:r-x,height:b-y}};
+}
+function assessRetryText(text){
+  if(typeof text!=='string')return {reason:'The reader gave no text.'};
+  const clean=text.trim();
+  if(!clean)return {reason:'The reader could not see a usable line.'};
+  if(clean.length>500||/[\u0000-\u001f\u007f\u2028\u2029]/.test(clean))
+    return {reason:'The retry did not return a single bounded line.'};
+  return {text:clean};
+}
+function retryCounts(value){
+  return Object.fromEntries(retryModes.map(k=>[k,Number.isSafeInteger(value?.[k])&&value[k]>=0?
+    Math.min(1000,value[k]):0]));
+}
+function chooseRetryMode(counts){
+  return counts.contrast>=2&&counts.contrast>counts.original?'contrast':'original';
+}
+function learnRetryModes(counts,votes){
+  const next=retryCounts(counts);
+  for(const mode of new Set(votes))if(retryModes.includes(mode))next[mode]=Math.min(1000,next[mode]+1);
+  return next;
+}
+// END retry witness core.
+
 function clearLineReview(){
-  photoLines=[];selectedLine=-1;
+  photoLines=[];selectedLine=-1;lineVotes.clear();clearLineProposal();
   $('lineChoices').replaceChildren();
   $('lineReview').hidden=true;$('lineDetail').hidden=true;
   $('lineCrop').width=1;$('lineCrop').height=1;
@@ -179,7 +238,7 @@ function openPhotoLine(index){
   if(pendingLineEdit()&&!confirm('Discard your unapplied line correction?'))return;
   const line=photoLines[index];
   if(!line)return;
-  selectedLine=index;
+  selectedLine=index;clearLineProposal();
   const original=$('photoPreview'),canvas=$('lineCrop');
   const crop=cropForLine(line.box,original.naturalWidth,original.naturalHeight);
   const scale=Math.min(1,1400/Math.max(crop.width,crop.height));
@@ -193,13 +252,17 @@ function openPhotoLine(index){
   $('lineDetail').hidden=false;
   renderLineChoices();syncPhotoButtons();$('lineHeading').focus();
 }
-function commitPhotoLine(value){
+function commitPhotoLine(value,confirmedMode=null){
   if(photoBusy)return;
   const result=applyLineReview($('photoText').value,photoLines,selectedLine,value.trim(),photoTextLimit);
   if(!result){
     $('photoStatus').textContent='Could not apply this line. Edit the full transcription below.';
     return;
   }
+  const lineId=photoLines[selectedLine].id;
+  if(retryModes.includes(confirmedMode))lineVotes.set(lineId,confirmedMode);
+  else lineVotes.delete(lineId);
+  clearLineProposal();
   photoLines=result.rows;
   $('photoText').value=result.text;
   $('lineText').value=photoLines[selectedLine].reading;
@@ -207,16 +270,160 @@ function commitPhotoLine(value){
   renderLineChoices();syncPhotoButtons();$('lineHeading').focus();
 }
 
+const retryKey='goatnote-reader-preference-v1';
+let lineProposal=null,retryMessage='',lineVotes=new Map();
+let photoTurn=0,originalPhotoURL=null;
+function currentRetryCounts(){
+  try{return retryCounts(JSON.parse(localStorage.getItem(retryKey)||'null'));}
+  catch{return retryCounts(null);}
+}
+function saveRetryVotes(votes){
+  if(!votes.length)return;
+  try{localStorage.setItem(retryKey,JSON.stringify(learnRetryModes(currentRetryCounts(),votes)));}
+  catch{/* preferences must never stop a note from saving */}
+}
+function clearLineProposal(){lineProposal=null;retryMessage='';}
+function retryFrame(){
+  const p=$('photoPreview');
+  return safeRetryCrop(photoLines,selectedLine,p.naturalWidth,p.naturalHeight);
+}
+function renderRetryControls(){
+  const counts=currentRetryCounts(), mode=chooseRetryMode(counts);
+  $('retryPreference').textContent=(mode==='contrast'?'Preferred: gentle contrast.':'Default: original ink.')+
+    ' Only second readings you use and save count toward this notebook’s preference.';
+  $('resetRetryPreference').hidden=counts.original+counts.contrast===0;
+  $('resetRetryPreference').disabled=photoBusy;
+  $('retryView').disabled=photoBusy;
+  const reason=retryFrame().reason;
+  $('readLineAgain').disabled=!!reason||photoBusy||pendingLineEdit();
+  $('retryWitness').textContent=retryMessage||
+    (reason||'The witness checks for overlap with lines the reader located. It does not certify the words.');
+  const valid=!!lineProposal&&lineProposal.line===selectedPhotoLine()&&!reason;
+  $('retryResult').hidden=!valid;
+  $('retryText').value=valid?lineProposal.text:'';
+  $('useRetry').disabled=!valid||photoBusy||pendingLineEdit();
+}
+function drawRetryImage(crop,mode){
+  const canvas=document.createElement('canvas');
+  // White padding is synthetic, never ink borrowed from the photo.
+  const s=Math.min(2,1200/Math.max(crop.width,crop.height));
+  const w=Math.max(1,Math.round(crop.width*s)),h=Math.max(1,Math.round(crop.height*s));
+  const pad=Math.max(6,Math.round(h*.18));
+  canvas.width=w+2*pad;canvas.height=h+2*pad;
+  const ctx=canvas.getContext('2d',{alpha:false});
+  ctx.fillStyle='#fff';ctx.fillRect(0,0,canvas.width,canvas.height);
+  ctx.drawImage($('photoPreview'),crop.x,crop.y,crop.width,crop.height,pad,pad,w,h);
+  if(mode==='contrast'){
+    // Stretch contrast without hard thresholding or dropping colored strokes.
+    const image=ctx.getImageData(pad,pad,w,h), d=image.data;
+    const bins=new Uint32Array(256);
+    for(let i=0;i<d.length;i+=4)bins[Math.min(d[i],d[i+1],d[i+2])]++;
+    let lo=0,hi=255,seen=0;
+    for(let k=0;k<256;k++){seen+=bins[k];if(seen>=w*h*.08){lo=k;break;}}
+    seen=0;
+    for(let k=255;k>=0;k--){seen+=bins[k];if(seen>=w*h*.08){hi=k;break;}}
+    if(hi-lo>=24){
+      for(let i=0;i<d.length;i+=4){
+        const gray=Math.min(d[i],d[i+1],d[i+2]);
+        const v=Math.round(gray*.25+Math.max(0,Math.min(255,255*(gray-lo)/(hi-lo)))*.75);
+        d[i]=d[i+1]=d[i+2]=v;
+      }
+      ctx.putImageData(image,pad,pad);
+    }
+  }
+  return canvas;
+}
+async function readLineAgain(){
+  if(photoBusy||pendingLineEdit())return;
+  const start=retryFrame(),line=selectedPhotoLine(),index=selectedLine;
+  if(!start.crop){retryMessage=start.reason;renderRetryControls();return;}
+  clearLineProposal();
+  const pick=$('retryView').value;
+  const mode=retryModes.includes(pick)?pick:chooseRetryMode(currentRetryCounts());
+  const epoch=photoEpoch,job={worker:null,stopped:false,closed:false};
+  readerJob=job;photoBusy=true;
+  retryMessage='Reading only this crop with '+(mode==='contrast'?'gentle contrast':'original ink')+'…';
+  renderLineChoices();syncPhotoButtons();
+  let timer;
+  try{
+    const work=async()=>{
+      const worker=await openPhotoWorker(job,epoch,false);
+      if(!worker)return null;
+      await worker.setParameters({tessedit_pageseg_mode:'7'}); // Tesseract SINGLE_LINE
+      return (await worker.recognize(drawRetryImage(start.crop,mode))).data.text;
+    };
+    const deadline=new Promise((_,reject)=>{
+      job.abort=reject;timer=setTimeout(()=>reject(Error('The line reader timed out.')),45000);
+    });
+    const answer=await Promise.race([work(),deadline]);
+    if(epoch!==photoEpoch||index!==selectedLine||line!==selectedPhotoLine())return;
+    const current=retryFrame(), decision=assessRetryText(answer);
+    if(!current.crop||!decision.text){retryMessage=current.reason||decision.reason;return;}
+    lineProposal={line,text:decision.text,mode};
+    retryMessage=decision.text===line.reading?'Both readings agree. Check the ink before accepting.':
+      'The readings differ. Compare both with the ink before choosing.';
+  }catch{
+    if(epoch===photoEpoch)retryMessage='The line reader could not finish. Your draft is unchanged.';
+  }finally{
+    clearTimeout(timer);stopReader(job);
+    if(readerJob===job)readerJob=null;
+    if(epoch===photoEpoch){photoBusy=false;renderLineChoices();syncPhotoButtons();}
+  }
+}
+async function rotatePhoto(step){
+  if(!photo||photoBusy||pendingLineEdit())return;
+  if(photoLines.some(line=>line.checked)){
+    $('photoStatus').textContent='Reviewed lines are protected. Save this note before starting a rotated read.';
+    return;
+  }
+  const epoch=photoEpoch,p=$('photoPreview');
+  photoBusy=true;syncPhotoButtons();
+  let nextURL=null;
+  try{
+    const next=(photoTurn+step+4)%4,source=new Image();
+    source.src=originalPhotoURL;await source.decode();
+    if(epoch!==photoEpoch)return;
+    const s=Math.min(1,3000/Math.max(source.naturalWidth,source.naturalHeight));
+    const w=Math.max(1,Math.round(source.naturalWidth*s)),h=Math.max(1,Math.round(source.naturalHeight*s));
+    const canvas=document.createElement('canvas');
+    canvas.width=next%2?h:w;canvas.height=next%2?w:h;
+    const ctx=canvas.getContext('2d',{alpha:false});
+    ctx.fillStyle='white';ctx.fillRect(0,0,canvas.width,canvas.height);
+    ctx.translate(canvas.width/2,canvas.height/2);ctx.rotate(next*Math.PI/2);
+    ctx.drawImage(source,-w/2,-h/2,w,h);
+    const blob=await new Promise(resolve=>canvas.toBlob(resolve,'image/png'));
+    if(epoch!==photoEpoch)return;
+    if(!blob)throw Error('No rotated image');
+    nextURL=URL.createObjectURL(blob);
+    const decoded=new Image();decoded.src=nextURL;await decoded.decode();
+    if(epoch!==photoEpoch)return;
+    const prior=photoURL;
+    photoTurn=next;photoURL=nextURL;nextURL=null;
+    p.src=photoURL;
+    if(prior!==originalPhotoURL)URL.revokeObjectURL(prior);
+    clearLineReview();
+    $('photoStatus').textContent='Photo rotated. The draft is unchanged; read again to get new line crops.';
+  }catch{
+    if(epoch===photoEpoch)$('photoStatus').textContent='Could not rotate this photo.';
+  }finally{
+    if(nextURL)URL.revokeObjectURL(nextURL);
+    if(epoch===photoEpoch){photoBusy=false;syncPhotoButtons();}
+  }
+}
+
 function sourceLabel(s){
   return s?.kind==='photo-transcription'&&typeof s.name==='string'&&s.name.length<=160
     ? 'Reviewed photo transcription · '+s.name : null;
 }
 function syncPhotoButtons(){
-  $('readPhoto').disabled=!photo||photoBusy;
+  const cannotReplace=!photo||photoBusy||pendingLineEdit()||photoLines.some(l=>l.checked);
+  $('readPhoto').disabled=cannotReplace;
+  $('rotateLeft').disabled=cannotReplace;
+  $('rotateRight').disabled=cannotReplace;
   $('photoRegion').disabled=!photo||photoBusy;
   $('photoText').disabled=!photo||photoBusy||pendingLineEdit();
   $('savePhoto').disabled=!photo||photoBusy||pendingLineEdit()||!$('photoText').value.trim();
-  renderLineEditor();
+  renderLineEditor();renderRetryControls();
 }
 function stopReader(job){
   if(!job)return;
@@ -232,6 +439,8 @@ function clearPhoto(){
   photoEpoch++;
   stopReader(readerJob);readerJob=null;
   if(photoURL)URL.revokeObjectURL(photoURL);
+  if(originalPhotoURL&&originalPhotoURL!==photoURL)URL.revokeObjectURL(originalPhotoURL);
+  originalPhotoURL=null;photoTurn=0;
   photoURL=null;photo=null;photoBusy=false;clearLineReview();
   $('photoPreview').hidden=true;$('photoPreview').removeAttribute('src');
   $('photoTitle').value='Photo note';$('photoText').value='';$('photoRegion').value='full';
@@ -252,7 +461,7 @@ async function photoFile(file){
     const type=png?'image/png':bytes[0]===255&&bytes[1]===216&&bytes[2]===255?'image/jpeg':null;
     if(!type)throw Error('Choose a JPEG or PNG.');
     const media=new Blob([bytes],{type});
-    photoURL=URL.createObjectURL(media);
+    photoURL=URL.createObjectURL(media);originalPhotoURL=photoURL;
     const preview=$('photoPreview');
     preview.src=photoURL;
     await preview.decode();
@@ -287,8 +496,26 @@ function loadPhotoReader(){
   }).catch(err=>{readerScript=null;throw err;});
   return readerScript;
 }
+async function openPhotoWorker(job,epoch,showProgress){
+  const reader=await loadPhotoReader();
+  if(job.stopped)return null;
+  const base=new URL('./ocr/',location.href);
+  job.worker=await reader.createWorker('eng',1,{
+    workerPath:new URL('worker.min.js',base).href,
+    corePath:new URL('core/',base).href,langPath:new URL('lang/',base).href,
+    workerBlobURL:false,cacheMethod:'none',
+    errorHandler:err=>job.abort?.(err),
+    logger:m=>{
+      if(!showProgress||epoch!==photoEpoch||job.stopped)return;
+      $('photoStatus').textContent=m.status==='recognizing text'?
+        'Reading text… '+Math.round(m.progress*100)+'%':'Preparing the local reader…';
+    }
+  });
+  if(job.stopped){job.closed=true;await job.worker.terminate();return null;}
+  return job.worker;
+}
 async function readPhoto(){
-  if(!photo||photoBusy)return;
+  if(!photo||photoBusy||pendingLineEdit()||photoLines.some(l=>l.checked))return;
   if($('photoText').value.trim()&&!confirm('Replace the current transcription with a new reading?'))return;
   const epoch=photoEpoch, job={worker:null,stopped:false,closed:false},region=$('photoRegion').value;readerJob=job;
   photoBusy=true;renderLineChoices();syncPhotoButtons();
@@ -296,21 +523,8 @@ async function readPhoto(){
   let timer;
   try{
     const work=async()=>{
-      const reader=await loadPhotoReader();
-      if(job.stopped)return null;
-      const base=new URL('./ocr/',location.href);
-      job.worker=await reader.createWorker('eng',1,{
-        workerPath:new URL('worker.min.js',base).href,
-        corePath:new URL('core/',base).href,langPath:new URL('lang/',base).href,
-        workerBlobURL:false,cacheMethod:'none',
-        errorHandler:err=>job.abort?.(err),
-        logger:m=>{
-          if(epoch!==photoEpoch||job.stopped)return;
-          $('photoStatus').textContent=m.status==='recognizing text'?
-            'Reading text… '+Math.round(m.progress*100)+'%':'Preparing the local reader…';
-        }
-      });
-      if(job.stopped){job.closed=true;await job.worker.terminate();return null;}
+      const worker=await openPhotoWorker(job,epoch,true);
+      if(!worker)return null;
       const preview=$('photoPreview'), canvas=document.createElement('canvas');
       const midpoint=Math.ceil(preview.naturalWidth/2);
       const width=region==='left'?midpoint:region==='right'?preview.naturalWidth-midpoint:preview.naturalWidth;
@@ -324,7 +538,7 @@ async function readPhoto(){
       ctx.drawImage(preview,offset,0,width,height,0,0,canvas.width,canvas.height);
       // Tesseract.js v6 has opt-in structured output. Ask for line boxes
       // from the same pass instead of loading a second model.
-      const {data}=await job.worker.recognize(canvas,{}, {text:true,blocks:true});
+      const {data}=await worker.recognize(canvas,{}, {text:true,blocks:true});
       return {data,geometry:{offset,width,height,canvasWidth:canvas.width,canvasHeight:canvas.height}};
     };
     const deadline=new Promise((_,reject)=>{
@@ -368,11 +582,25 @@ for(const id of ['cameraImage','pickImage'])$(id).onchange=async e=>{
   if(file)await photoFile(file);
 };
 $('readPhoto').onclick=readPhoto;
+$('rotateLeft').onclick=()=>rotatePhoto(-1);
+$('rotateRight').onclick=()=>rotatePhoto(1);
+$('readLineAgain').onclick=readLineAgain;
+$('retryView').onchange=()=>{clearLineProposal();renderRetryControls();};
+$('useRetry').onclick=()=>{
+  if(photoBusy||pendingLineEdit()||!lineProposal||lineProposal.line!==selectedPhotoLine()||!retryFrame().crop)return;
+  commitPhotoLine(lineProposal.text,lineProposal.mode);
+};
+$('resetRetryPreference').onclick=()=>{
+  lineVotes.clear();
+  try{localStorage.removeItem(retryKey);}catch{}
+  renderRetryControls();
+};
 $('photoText').oninput=()=>{
   // A free-form edit can move or duplicate lines. Keep the original crop
   // previews, but never splice into text when their anchors are stale.
   if(photoLines.some(l=>l.span)){
-    photoLines=photoLines.map(l=>({...l,span:null,checked:false}));
+    lineVotes.clear();clearLineProposal();
+    photoLines=photoLines.map(l=>({...l,span:null}));
     $('photoStatus').textContent='Full draft edited. Source crops are still viewable; line corrections are no longer linked.';
     renderLineChoices();
   }
@@ -388,13 +616,16 @@ $('savePhoto').onclick=()=>{
   if(!photo||photoBusy||pendingLineEdit()||!text.trim()||text.length>photoTextLimit)return;
   flushDraft();
   const record={id:uid(),title:$('photoTitle').value.trim().slice(0,160)||'Photo note',
-    createdAt:stamp(),updatedAt:stamp(),draft:text,versions:[],margins:[],returnThreads:[],photoSource:photo};
+    createdAt:stamp(),updatedAt:stamp(),draft:text,versions:[],margins:[],returnThreads:[],photoSource:{...photo,rotationQuarterTurns:photoTurn}};
   record.versions.push({id:uid(),title:record.title,text,createdAt:record.createdAt});
   db.notes.unshift(record);selected=record.id;viewVersion=null;
-  $('photoDialog').close();render();persist();$('body').focus();
+  const confirmed=[...lineVotes.values()];
+  $('photoDialog').close();render();
+  if(persist())saveRetryVotes(confirmed);
+  $('body').focus();
 };
 
-function persist(){try{localStorage.setItem(KEY,JSON.stringify(db));$('status').textContent='Saved locally';}catch(e){$('status').textContent='Storage failed — export a backup';alert('Browser storage failed. Please export a backup before leaving this page.');}}
+function persist(){try{localStorage.setItem(KEY,JSON.stringify(db));$('status').textContent='Saved locally';return true;}catch(e){$('status').textContent='Storage failed — export a backup';alert('Browser storage failed. Please export a backup before leaving this page.');return false;}}
 function note(){return db.notes.find(n=>n.id===selected)||null}function current(n){return n.versions[n.versions.length-1]}function showing(n){return n.versions.find(v=>v.id===viewVersion)||current(n)}
 function create(template=false){const id=uid(),now=stamp(),content=template?['IDENTITY CARRY — '+new Date().toLocaleDateString(),'','OCCURRENCE — What happened, or what am I experiencing?','','WITNESS — What did I notice, feel, think, or do?','','DISCERNMENT — What do I know, assume, and leave unresolved?','','AGENCY — What matters to me, and what can I choose now?','','CARRY — What do I want to remember, preserve, or leave open?','','RE-ENTRY — To be added later, without erasing this account:'].join('\n'):'';db.notes.unshift({id,title:template?'Identity Carry · '+new Date().toLocaleDateString():'Untitled',createdAt:now,updatedAt:now,draft:content,versions:[{id:uid(),text:content,title:template?'Identity Carry · '+new Date().toLocaleDateString():'Untitled',createdAt:now}],margins:[],returnThreads:[]});selected=id;viewVersion=null;persist();render();$('body').focus();}
 function commit(n){if(!n)return;const last=current(n);if(n.draft!==last.text||n.title!==(last.title||n.title)){const v={id:uid(),text:n.draft,createdAt:stamp()};v.title=n.title;n.versions.push(v);n.updatedAt=v.createdAt;persist();return v;}return last;}
@@ -417,7 +648,7 @@ $('deleteNote').onclick=()=>{const n=note();if(!n||!confirm('Permanently delete 
 $('addMargin').onclick=()=>{const n=note();if(!n)return;const ta=$('body'),a=ta.selectionStart,b=ta.selectionEnd;pendingRange=a!==b?{start:a,end:b,quote:ta.value.slice(a,b)}:null;$('selection').textContent=pendingRange?'Selected passage: “'+pendingRange.quote+'”':'Margin on the whole note';$('marginText').value='';$('kind').value='witness';$('marginForm').hidden=false;$('marginText').focus()};$('cancelMargin').onclick=()=>{$('marginForm').hidden=true;pendingRange=null};
 $('saveMargin').onclick=()=>{const n=note(),val=$('marginText').value.trim();if(!n||!val)return;flushDraft();const v=viewVersion?showing(n):commit(n);const r=pendingRange;if(r&&v.text.slice(r.start,r.end)!==r.quote){alert('The selected passage changed while you were writing this margin. Select the passage again before attaching it.');return;}const anchor=r||null;n.margins.push({id:uid(),kind:$('kind').value,text:val,versionId:v.id,anchor,createdAt:stamp()});n.updatedAt=stamp();persist();pendingRange=null;render()};
 $('exportNote').onclick=()=>{flushDraft();const n=note();if(!n)return;const lines=['# '+n.title,'','GOATnote export · '+stamp(),'','This is a readable copy, not a JSON restorable backup.','','## Current draft','',n.draft,''];const photoLine=sourceLabel(n.photoSource);if(photoLine){lines.splice(7,0,photoLine,'');if(/^[0-9a-f]{64}$/.test(n.photoSource.sha256||''))lines.splice(9,0,'Original image SHA-256: '+n.photoSource.sha256,'');}for(const [i,v] of n.versions.entries()){lines.push('## Source version '+(i+1)+' · '+v.createdAt,'',v.text,'','### Margins attached to this source','');const attached=n.margins.filter(m=>m.versionId===v.id);if(!attached.length)lines.push('(none)','');for(const m of attached){lines.push('#### '+m.kind+' · '+m.createdAt,'',m.anchor?'Original quoted passage: '+m.anchor.quote:'Whole-note margin','',m.text,'')}}for(const t of n.returnThreads||[]){lines.push('## Return Thread · '+t.createdAt,'','Original source version ID: '+t.sourceVersionId,'');for(const entry of t.entries){lines.push('### '+entry.kind+' · '+entry.createdAt,'',entry.text,'')}}const blob=new Blob([lines.join('\n')],{type:'text/markdown;charset=utf-8'}),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=(n.title.toLowerCase().replace(/[^a-z0-9-]+/g,'-').replace(/^-|-$/g,'').slice(0,48)||'goatnote')+'.md';document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1000)};$('exportBtn').onclick=()=>{flushDraft();const blob=new Blob([JSON.stringify(db,null,2)],{type:'application/json'}),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download='GOATnote-backup-'+new Date().toISOString().slice(0,10)+'.json';document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1000)};
-$('importBtn').onclick=()=>$('fileInput').click();$('fileInput').onchange=async e=>{const file=e.target.files?.[0];if(!file)return;try{const data=JSON.parse(await file.text());if(!data||data.schema!==1||!Array.isArray(data.notes)||!data.notes.every(n=>typeof n.id==='string'&&typeof n.title==='string'&&typeof n.draft==='string'&&Array.isArray(n.versions)&&n.versions.length>0&&Array.isArray(n.margins)&&(n.returnThreads===undefined||(Array.isArray(n.returnThreads)&&n.returnThreads.every(t=>typeof t.id==='string'&&typeof t.sourceVersionId==='string'&&n.versions.some(v=>v.id===t.sourceVersionId)&&typeof t.createdAt==='string'&&Array.isArray(t.entries)&&t.entries.length>0&&t.entries.every(e=>typeof e.id==='string'&&['reflection','question','carry'].includes(e.kind)&&typeof e.text==='string'&&typeof e.createdAt==='string'))))))throw Error('Not a valid GOATnote v1 backup');if(!confirm('Replace the entire current notebook with this backup? Export your current notebook first if you wish to keep it.'))return;db=data;selected=db.notes[0]?.id||null;viewVersion=null;persist();render();}catch(err){alert('Import failed: '+err.message)}finally{e.target.value=''}};
+$('importBtn').onclick=()=>$('fileInput').click();$('fileInput').onchange=async e=>{const file=e.target.files?.[0];if(!file)return;try{const data=JSON.parse(await file.text());if(!data||data.schema!==1||!Array.isArray(data.notes)||!data.notes.every(n=>typeof n.id==='string'&&typeof n.title==='string'&&typeof n.draft==='string'&&Array.isArray(n.versions)&&n.versions.length>0&&Array.isArray(n.margins)&&(n.returnThreads===undefined||(Array.isArray(n.returnThreads)&&n.returnThreads.every(t=>typeof t.id==='string'&&typeof t.sourceVersionId==='string'&&n.versions.some(v=>v.id===t.sourceVersionId)&&typeof t.createdAt==='string'&&Array.isArray(t.entries)&&t.entries.length>0&&t.entries.every(e=>typeof e.id==='string'&&['reflection','question','carry'].includes(e.kind)&&typeof e.text==='string'&&typeof e.createdAt==='string'))))))throw Error('Not a valid GOATnote v1 backup');if(!confirm('Replace the entire current notebook with this backup? Export your current notebook first if you wish to keep it.'))return;db=data;selected=db.notes[0]?.id||null;viewVersion=null;if(persist()){try{localStorage.removeItem(retryKey);}catch{}}render();}catch(err){alert('Import failed: '+err.message)}finally{e.target.value=''}};
 document.addEventListener('keydown',e=>{if(!(e.ctrlKey||e.metaKey))return;const key=e.key.toLowerCase();if(key==='s'){e.preventDefault();$('saveVersion').click()}if(e.altKey&&key==='m'){e.preventDefault();$('addMargin').click()}if(e.altKey&&key==='n'){e.preventDefault();$('newNote').click()}if(e.altKey&&key==='d'){e.preventDefault();$('dailyNote').click()}});window.addEventListener('beforeunload',()=>{if(draftTimer)persist()});selected=db.notes[0]?.id||null;render();if(typeof navigator!=='undefined'&&'serviceWorker' in navigator&&/^https?:$/.test(location.protocol)){navigator.serviceWorker.register('./sw.js').catch(()=>{});}
 })();
 </script>

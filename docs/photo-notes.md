@@ -32,6 +32,34 @@ miss a line entirely, so compare with the full photo as well. If the reader's
 line order disagrees with its transcript, or you edit the full transcript
 directly, the source crops remain viewable but can no longer replace text.
 
+## Rotate, retry, and keep what you checked
+
+If a photo opens sideways, use **Rotate left** or **Rotate right** before
+reviewing lines. GOATnote keeps the original photo fingerprint; the rotation
+only changes the preview and reading coordinates. Once you confirm a line,
+page rereads and rotation are disabled for this draft so they cannot erase a
+reviewed correction.
+
+Open **Try reading just this line again** under an unchecked line. The
+witness refuses a crop that overlaps another detected line, a stale text
+anchor, or a retry that returns no usable single line. It passes the
+original-pixel crop (not the padded human preview) to Tesseract in single-line
+mode. You can choose original ink or gentle contrast. The result is a
+proposal; you can take it, edit manually, or leave `[unclear]`. Agreement
+does not prove what the ink says, and overlap checks cannot account for lines
+the first reader missed. The flow borrows the protected human anchors and
+bounded retries from [Haunted Toaster's Listener](https://github.com/the-static-collective/the-haunted-toaster/blob/3652c2a96b6b287cda316d1c92daadf7c7417eaf/src/full-measure/src/align/anchor-guided.cjs).
+
+**Suggested first** starts with original ink. If you explicitly use a second
+reading and then save the note, GOATnote adds at most one tally per method for
+that note. At least two contrast tallies and a lead over original are required
+before contrast is tried first. Cancelled drafts, unchecked guesses, manual
+edits and `[unclear]` do not teach it. The tally stores no text, image, or
+model training data, stays in this browser notebook, and can be cleared with
+**Forget reader preference**. It is not included in backups and is cleared when you successfully replace the notebook from a backup. Manual method selection always overrides it.
+This is a workflow preference, not evidence of improved handwriting accuracy.
+TrOCR is not bundled.
+
 ## Run the reader
 
 ```sh

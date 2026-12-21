@@ -69,6 +69,8 @@ try{
   await page.locator('#lineText').fill('GOAT NOTE, reviewed');
   assert(await page.locator('#savePhoto').isDisabled(),'save waits for the pending correction');
   await page.locator('#useLine').click();
+  assert(await page.locator('#readLineAgain').isDisabled(),'human correction locks machine retries');
+  assert(await page.locator('#readPhoto').isDisabled(),'whole-page retry cannot erase a reviewed line');
   await lineButtons.nth(1).click();
   await page.locator('#markUnclear').click();
   assert.match(await page.locator('#photoText').inputValue(),/^GOAT NOTE, reviewed\n+\[unclear\]$/);
@@ -107,6 +109,63 @@ try{
   await dialog.getByRole('button',{name:'Cancel'}).click();
   assert.equal((await notes()).length,1,'right-page trial was not saved');
 
+  const preferences=()=>page.evaluate(()=>JSON.parse(localStorage.getItem('goatnote-reader-preference-v1')||'null'));
+  const openRetry=async (useContrast=true)=>{
+    await dialog.getByRole('button',{name:'Read text',exact:true}).click();
+    await lineButtons.first().waitFor({state:'visible'});
+    await lineButtons.first().click();
+    if(!await page.locator('#retryTools').evaluate(e=>e.open))await page.locator('#retryTools summary').click();
+    if(useContrast)await page.locator('#retryView').selectOption('contrast');
+    const original=await page.locator('#photoText').inputValue();
+    await page.locator('#readLineAgain').click();
+    await page.locator('#retryResult').waitFor({state:'visible',timeout:50000});
+    assert.match(await page.locator('#retryText').inputValue(),/GOAT NOTE/i);
+    assert.equal(await page.locator('#photoText').inputValue(),original,'proposal cannot edit the draft');
+    await page.locator('#useRetry').click();
+    assert(await page.locator('#readLineAgain').isDisabled(),'accepted retry is locked as a human decision');
+  };
+  await pick('retry-cancel.png');
+  await openRetry();
+  assert.equal(await preferences(),null,'not yet saved');
+  await dialog.getByRole('button',{name:'Cancel'}).click();
+  assert.equal(await preferences(),null,'cancelled proposals do not teach');
+  for(const name of ['trial-a.png','trial-b.png']){
+    await pick(name);
+    await openRetry();
+    await dialog.getByRole('button',{name:'Save as new note'}).click();
+  }
+  assert.deepEqual(await preferences(),{original:0,contrast:2});
+  await page.reload();
+  const clockwise=Buffer.from(await page.evaluate(()=>{
+    const c=document.createElement('canvas');c.width=375;c.height=900;
+    const ctx=c.getContext('2d');
+    ctx.fillStyle='white';ctx.fillRect(0,0,c.width,c.height);
+    ctx.translate(c.width,0);ctx.rotate(Math.PI/2);
+    ctx.fillStyle='black';ctx.font='bold 65px sans-serif';
+    ctx.fillText('GOAT NOTE',65,145);
+    return c.toDataURL('image/png').split(',')[1];
+  }),'base64');
+  await pick('held-out-rotation.png',clockwise);
+  await dialog.getByRole('button',{name:'Rotate left'}).click();
+  await page.waitForFunction(()=>document.querySelector('#photoPreview').naturalWidth===900);
+  assert.equal(await page.locator('#retryPreference').textContent().then(t=>t.startsWith('Preferred: gentle contrast.')),true);
+  await openRetry(false);
+  assert.deepEqual(await preferences(),{original:0,contrast:2},'learning waits for a saved note');
+  await dialog.getByRole('button',{name:'Save as new note'}).click();
+  assert.equal((await notes())[0].photoSource.rotationQuarterTurns,3);
+  assert.deepEqual(await preferences(),{original:0,contrast:3},'the learned mode was used and explicitly accepted');
+  const storedNotes=(await notes()).length;
+  await pick('forget-preference.png');
+  await dialog.getByRole('button',{name:'Read text',exact:true}).click();
+  await lineButtons.first().waitFor({state:'visible'});
+  await lineButtons.first().click();
+  if(!await page.locator('#retryTools').evaluate(e=>e.open))await page.locator('#retryTools summary').click();
+  await page.locator('#resetRetryPreference').click();
+  assert.equal(await preferences(),null,'forget clears only the learned mode');
+  assert.equal((await notes()).length,storedNotes);
+  await dialog.getByRole('button',{name:'Cancel'}).click();
+
+
   await page.getByRole('button',{name:'+ Photo note',exact:true}).click();
   await page.locator('#pickImage').setInputFiles({name:'invalid.png',mimeType:'image/png',buffer:Buffer.from('not PNG')});
   await page.waitForFunction(()=>document.querySelector('#photoStatus').textContent==='Choose a JPEG or PNG.');
@@ -122,7 +181,7 @@ try{
   assert.equal((await notes())[0].versions[0].text,'Transcribed manually');
   assert.deepEqual(foreign,[],'no requests beyond the local host');
   assert.deepEqual(posted,[],'no photo uploads');
-  console.log('PASS: mobile-sized Chrome photo, real OCR, right-page crop, line corrections, explicit save, reload, cancel, format check, missing-reader fallback, and no upload.');
+  console.log('PASS: mobile-sized Chrome photo, real OCR, right-page crop, line corrections, explicit save, reload, cancel, format check, missing-reader fallback, witnessed retry, rotation, local learning, and no upload.');
 }finally{
   await browser?.close();
   server.close();
